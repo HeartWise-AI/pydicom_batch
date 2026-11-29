@@ -13,6 +13,7 @@ import concurrent.futures
 import numpy as np
 import inquirer
 import ast
+import re
 import threading
 import logging
 import logging.handlers
@@ -390,6 +391,36 @@ def create_dataset(request):
     except Exception as exc:
         raise exc
     return ds
+
+SINGLE_UID = re.compile(r'[0-9]+(\.[0-9]+)+')
+
+# Unique keys that must each hold one UID at a given move level. Empty values, wildcards and UID lists are
+# universal or multi-value matchers and would pull studies outside the requested cohort.
+MOVE_LEVEL_UNIQUE_KEYS = {
+    'STUDY': ['StudyInstanceUID'],
+    'SERIES': ['StudyInstanceUID', 'SeriesInstanceUID'],
+    'IMAGE': ['StudyInstanceUID', 'SeriesInstanceUID', 'SOPInstanceUID'],
+}
+
+
+def move_identifier_error(identifier):
+    """Return why a C-MOVE identifier is not scoped to specific objects, or None if it is."""
+    level = str(identifier.get('QueryRetrieveLevel', '')).strip().upper()
+    if level not in MOVE_LEVEL_UNIQUE_KEYS:
+        return f'unsupported QueryRetrieveLevel {level!r}'
+    for keyword in MOVE_LEVEL_UNIQUE_KEYS[level]:
+        if keyword not in identifier or identifier[keyword].VM != 1:
+            return f'{keyword} is not a single UID'
+        value = str(identifier[keyword].value)
+        if len(value) > 64 or not SINGLE_UID.fullmatch(value):
+            return f'{keyword} is not a single UID'
+    if 'PatientID' in identifier:
+        element = identifier['PatientID']
+        value = str(element.value) if element.VM == 1 else ''
+        if not value.strip() or any(c in value for c in '*?\\'):
+            return 'PatientID is empty or a wildcard'
+    return None
+
 
 def split_date_range(date_range):
     """Split a date range string (YYYYMMDD-YYYYMMDD) into 5-day intervals"""
@@ -998,6 +1029,17 @@ class SCU(object):
         # Extract study info for logging
         study_uid = next((elem.split('=')[1] for elem in request['elements'] if elem.startswith('StudyInstanceUID=')), 'unknown')
         patient_id = next((elem.split('=')[1] for elem in request['elements'] if elem.startswith('PatientID=')), 'unknown')
+
+        scope_error = move_identifier_error(identifier)
+        if scope_error:
+            if self.pbar:
+                with self.pbar_lock:
+                    self.pbar.update(1)
+            filepath_requests_failed = os.path.join(self.config['output']['directory'], 'requests.failed')
+            dict_to_csv(request, filepath_requests_failed, request.keys())
+            logger.error(f"C-MOVE refused: PatientID={patient_id}, StudyUID={study_uid[:30]}..., {scope_error}")
+            batch_stats.record_failure()
+            return
 
         if not self.association.is_established:
             self.retry_association()
