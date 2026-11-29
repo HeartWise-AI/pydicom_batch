@@ -63,19 +63,24 @@ def pydicombatch(config_file, operation, dry_run=False):
         logger.info(f"PACS: {merged_config['pacs']['hostname']}:{merged_config['pacs']['port']} (AET: {merged_config['pacs']['aet']})")
         logger.info(f"Local AET: {merged_config['local']['aet']}")
 
+        scp = None
         if operation == 'c-move' and not dry_run:
             scp = SCP(merged_config)
             scp.start_server()
             logger.info(f"SCP server started on port {merged_config['local']['port']}")
+        interrupted = False
         try:
             process_request_batch(merged_config, dry_run=dry_run)
         except KeyboardInterrupt:
+            interrupted = True
             logger.warning("Extraction interrupted by user (CTRL-C)")
             print('\nExtraction stopped. To resume extraction, please re-execute the script.')
-            if operation == 'c-move' and not dry_run:
+        finally:
+            if scp is not None:
                 scp.stop_server()
                 logger.info("SCP server stopped")
 
+        if interrupted:
             # For c-move, use the output directory for failed requests
             # For c-find, use the directory of the database file
             if operation == 'c-move':
