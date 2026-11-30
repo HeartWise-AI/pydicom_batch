@@ -94,6 +94,11 @@ from pynetdicom.sop_class import (
 
 continue_extraction = True
 
+
+class AssociationLost(Exception):
+    """The association with the PACS could not be re-established."""
+
+
 # Global statistics tracker
 class BatchStatistics:
     """Track statistics for batch processing."""
@@ -374,6 +379,45 @@ def dict_to_csv(write_dict, filepath, fieldnames):
             writer.writeheader()
             writer.writerow(write_dict)
 
+def request_key(request):
+    elements = request['elements']
+    if isinstance(elements, str):
+        elements = ast.literal_eval(elements)
+    return tuple(sorted(elements))
+
+def record_failed_requests(config, requests):
+    filepath_requests_failed = os.path.join(config['output']['directory'], 'requests.failed')
+    for request in requests:
+        dict_to_csv(request, filepath_requests_failed, request.keys())
+
+def reconcile_failed_requests(config, requests):
+    """Atomically rewrite requests.failed with every request, from that file or from this run, that is not completed."""
+    filepath_requests_completed = os.path.join(config['output']['directory'], 'requests.completed')
+    filepath_requests_failed = os.path.join(config['output']['directory'], 'requests.failed')
+
+    completed = {request_key(request) for request in request_from_csv(filepath_requests_completed)}
+    remaining = {}
+    for request in request_from_csv(filepath_requests_failed) + list(requests):
+        key = request_key(request)
+        if key not in completed and key not in remaining:
+            remaining[key] = request
+
+    if not remaining:
+        if os.path.exists(filepath_requests_failed):
+            os.remove(filepath_requests_failed)
+        return
+
+    fieldnames = sorted({key for request in remaining.values() for key in request})
+    filepath_tmp = filepath_requests_failed + '.tmp'
+    with open(filepath_tmp, 'w', newline='') as csvfile:
+        writer = csv.DictWriter(csvfile, fieldnames=fieldnames, dialect='excel', restval='')
+        writer.writeheader()
+        for request in remaining.values():
+            writer.writerow(neutralize_row(request))
+        csvfile.flush()
+        os.fsync(csvfile.fileno())
+    os.replace(filepath_tmp, filepath_requests_failed)
+
 def add_element_to_list(element_list, key, value):
     if [x if ((x.partition('=')[0] == key) or (x == key)) else None for x in element_list]:
         return [f'{key}={value}' if ((x.partition('=')[0] == key) or (x == key)) else x for x in element_list]
@@ -644,12 +688,18 @@ def pending_requests(config):
 def failed_requests(config):
     """
     Returns failed requests to enable re-trying.
-    Reads from requests.failed, removes the file, and returns those requests for retry.
+    requests.failed is kept until the run ends, when reconcile_failed_requests() replaces it.
     """
+    filepath_requests_completed = os.path.join(config['output']['directory'], 'requests.completed')
     filepath_requests_failed = os.path.join(config['output']['directory'], 'requests.failed')
 
-    reqs_failed = request_from_csv(filepath_requests_failed)
-    requests = list(set(reqs_failed))
+    completed = {request_key(request) for request in request_from_csv(filepath_requests_completed)}
+    unique_failed = {}
+    for request in request_from_csv(filepath_requests_failed):
+        key = request_key(request)
+        if key not in completed:
+            unique_failed.setdefault(key, request)
+    requests = list(unique_failed.values())
     
     if requests:
         logger.warning(f"Found {len(requests)} failed requests to retry")
@@ -668,11 +718,6 @@ def failed_requests(config):
             request['elements'] = list(sorted(ast.literal_eval(request['elements'])))
             request['throttle_time'] = float(request['throttle_time'])
             request['threads'] = int(request['threads'])
-        
-        # Remove the failed file so retried requests get fresh tracking
-        if os.path.exists(filepath_requests_failed):
-            os.remove(filepath_requests_failed)
-            logger.debug(f"Removed {filepath_requests_failed} for fresh retry tracking")
     else:
         logger.info("No failed requests found, checking for pending requests...")
         requests = pending_requests(config)
@@ -765,11 +810,14 @@ def process_request_batch(config, dry_run=False):
             unit='rqst')
         pbar_lock = threading.Lock()  # Create a shared lock for the progress bar
         fn = lambda x : thread_scu_function(config, pbar, pbar_lock, x)
-        if config['request']['threads'] > 1:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=config['request']['threads']) as executor:
-                executor.map(fn, split_requests)
-        else:
-            fn(split_requests[0])
+        try:
+            if config['request']['threads'] > 1:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=config['request']['threads']) as executor:
+                    executor.map(fn, split_requests)
+            else:
+                fn(split_requests[0])
+        finally:
+            reconcile_failed_requests(config, requests)
         pbar.close()
         
         # Finish statistics and show summary
@@ -875,8 +923,10 @@ class SCU(object):
                 logger.debug('Association re-established successfully')
                 return
 
+        if self.association.is_established:
+            return
         logger.critical('Failed to establish association after 30 attempts')
-        sys.exit(1)
+        raise AssociationLost('Failed to establish association after 30 attempts')
 
 
     def create_query_model(self):
@@ -902,10 +952,14 @@ class SCU(object):
         global continue_extraction
 
         self.association = self.establish_association()
-        for request in requests:
+        for index, request in enumerate(requests):
             if continue_extraction:
                 self.wait_until_scheduled_time()
-                self.process_request(request)
+                try:
+                    self.process_request(request)
+                except AssociationLost:
+                    record_failed_requests(self.config, requests[index:])
+                    return
                 time.sleep(request['throttle_time'])
         self.association.release()
         
@@ -967,7 +1021,7 @@ class SCU(object):
                             self.pbar.update(1)
                     # Status Success, Warning, Cancel, Failure
                     request_duration = time.time() - request_start
-                    if status.Status in [0x0000]:
+                    if status and status.Status in [0x0000]:
                         if response_count > 4500:
                             study_date = next((elem.split('=')[1] for elem in request['elements'] if elem.startswith('StudyDate=')), None)
                             logger.warning(f"Large response count ({response_count}) for date range {study_date}. Consider using smaller date ranges (Limit is 5000).")
@@ -979,7 +1033,8 @@ class SCU(object):
                         filepath_requests_failed = os.path.join(self.config['output']['directory'], 'requests.failed')
                         dict_to_csv(request, filepath_requests_failed, request.keys())
                         study_date = next((elem.split('=')[1] for elem in request['elements'] if elem.startswith('StudyDate=')), None)
-                        logger.error(f"C-FIND failed for date range {study_date}: status=0x{status.Status:04X}")
+                        status_text = f"0x{status.Status:04X}" if status else "none (association aborted or timed out)"
+                        logger.error(f"C-FIND failed for date range {study_date}: status={status_text}")
                         batch_stats.record_failure()
                 
                     
@@ -999,10 +1054,9 @@ class SCU(object):
         study_uid = next((elem.split('=')[1] for elem in request['elements'] if elem.startswith('StudyInstanceUID=')), 'unknown')
         patient_id = next((elem.split('=')[1] for elem in request['elements'] if elem.startswith('PatientID=')), 'unknown')
 
-        if not self.association.is_established:
-            self.retry_association()
-        
         for attempt in range(max_retries + 1):
+            if not self.association.is_established:
+                self.retry_association()
             if self.association.is_established:
                 try:
                     responses = self.association.send_c_move(identifier, self.config['local']['aet'], self.query_model)
