@@ -81,6 +81,7 @@ def setup_logging(output_dir, log_level=logging.INFO):
 from pynetdicom import (
     AE, QueryRetrievePresentationContexts
 )
+from pynetdicom.transport import AssociationSocket
 
 from pynetdicom.sop_class import (
     PatientRootQueryRetrieveInformationModelFind,
@@ -93,6 +94,60 @@ from pynetdicom.sop_class import (
 )
 
 continue_extraction = True
+
+MAX_PENDING_MATCHES = 5000
+MAX_FIELD_CHARACTERS = 4096
+# pynetdicom buffers a whole PDU and a whole DIMSE message before send_find sees it, so the bytes read
+# from the archive after each request are capped as well: room for every match to carry one field at
+# the size cap in 4-byte characters.
+MAX_RESPONSE_BYTES = MAX_PENDING_MATCHES * 4 * MAX_FIELD_CHARACTERS
+
+
+class ArchiveResponseRejected(ValueError):
+    pass
+
+
+def archive_response_rejected(what, limit, observed):
+    message = f"{observed} {what}, limit is {limit}"
+    logger.error(f"archive response rejected: {message}")
+    return ArchiveResponseRejected(message)
+
+
+def check_saved_cell(value, filepath):
+    if len(value) > MAX_FIELD_CHARACTERS:
+        raise archive_response_rejected(f"characters in a field of {filepath}", MAX_FIELD_CHARACTERS, len(value))
+
+
+class ResponseLimitedSocket(AssociationSocket):
+    """Refuses to read more than MAX_RESPONSE_BYTES from the peer since we last sent it a PDU.
+
+    pynetdicom sends and receives on the association's reactor thread, so the counter is never shared.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.received = 0
+        self.rejected = None
+
+    def send(self, bytestream):
+        self.received = 0
+        super().send(bytestream)
+
+    def recv(self, nr_bytes):
+        # pynetdicom handles the OSError as a closed connection, so a PDU body past the cap is never read
+        if self.received + nr_bytes > MAX_RESPONSE_BYTES:
+            self.rejected = archive_response_rejected('bytes received', MAX_RESPONSE_BYTES, self.received + nr_bytes)
+            raise OSError(str(self.rejected))
+        data = super().recv(nr_bytes)
+        self.received += len(data)
+        return data
+
+
+class ResponseLimitedAE(AE):
+    def _create_socket(self, assoc, address, tls_args):
+        sock = ResponseLimitedSocket(assoc, address=address)
+        sock.tls_args = tls_args
+        return sock
 
 # Global statistics tracker
 class BatchStatistics:
@@ -237,7 +292,7 @@ def preflight_check(config):
     # Check 1: C-ECHO to PACS
     logger.info(f"Testing PACS connectivity: {config['pacs']['hostname']}:{config['pacs']['port']}")
     
-    ae = AE(ae_title=config['local']['aet'])
+    ae = ResponseLimitedAE(ae_title=config['local']['aet'])
     ae.add_requested_context(Verification)
     ae.acse_timeout = 30
     ae.dimse_timeout = 30
@@ -357,6 +412,7 @@ def request_from_csv(filepath):
                 for key, value in row.items():
                     if key is not None:  # Skip None keys from malformed CSV
                         clean_row[key] = restore_cell(str(value)) if value is not None else ""
+                        check_saved_cell(clean_row[key], filepath)
                 rows.append(hashabledict(clean_row))
         return rows
     else:
@@ -553,7 +609,9 @@ def create_requests(config):
                 for row in sorted_rows:
                     row_request = config['request'].copy()
                     for key in row:
-                        row_request['elements'] = add_element_to_list(row_request['elements'], key, restore_cell(row[key]))
+                        value = restore_cell(row[key])
+                        check_saved_cell(str(value), config['request']['elements_batch_file'])
+                        row_request['elements'] = add_element_to_list(row_request['elements'], key, value)
                     row_request['elements'] = sorted(row_request['elements'])
                     requests.append(row_request)
         else:
@@ -820,7 +878,7 @@ class SCU(object):
         
     def create_ae(self):
         # Create application entity
-        ae = AE(ae_title=self.config['local']['aet'])
+        ae = ResponseLimitedAE(ae_title=self.config['local']['aet'])
 
         # Set timeouts
         ae.acse_timeout = 300
@@ -905,7 +963,10 @@ class SCU(object):
         for request in requests:
             if continue_extraction:
                 self.wait_until_scheduled_time()
-                self.process_request(request)
+                try:
+                    self.process_request(request)
+                except ArchiveResponseRejected:
+                    pass
                 time.sleep(request['throttle_time'])
         self.association.release()
         
@@ -934,6 +995,12 @@ class SCU(object):
                 if status and status.Status in [0xFF00, 0xFF01]:
                     # Status pending
                     response_count += 1
+                    if response_count > MAX_PENDING_MATCHES:
+                        self.reject_find(request, archive_response_rejected('pending matches', MAX_PENDING_MATCHES, response_count))
+                    for elem in rsp_identifier:
+                        size = len(str(elem.value))
+                        if size > MAX_FIELD_CHARACTERS:
+                            self.reject_find(request, archive_response_rejected(f'{elem.keyword or elem.tag} characters', MAX_FIELD_CHARACTERS, size))
                     # Apply description filters if enabled
                     should_save = True
                     if 'description_filter' in self.config['request'] and self.config['request']['description_filter']['enabled']:
@@ -962,6 +1029,8 @@ class SCU(object):
                         path = os.path.join(self.config['output']['directory'], self.config['output']['database_file'])
                         dataset_to_csv(rsp_identifier, path, keywords)
                 else:
+                    if not status and self.association.dul.socket.rejected is not None:
+                        self.reject_find(request, self.association.dul.socket.rejected)
                     if self.pbar:
                         with self.pbar_lock:  # Use lock when updating the progress bar
                             self.pbar.update(1)
@@ -970,7 +1039,7 @@ class SCU(object):
                     if status.Status in [0x0000]:
                         if response_count > 4500:
                             study_date = next((elem.split('=')[1] for elem in request['elements'] if elem.startswith('StudyDate=')), None)
-                            logger.warning(f"Large response count ({response_count}) for date range {study_date}. Consider using smaller date ranges (Limit is 5000).")
+                            logger.warning(f"Large response count ({response_count}) for date range {study_date}. Consider using smaller date ranges (Limit is {MAX_PENDING_MATCHES}).")
                         filepath_requests_completed = os.path.join(self.config['output']['directory'], 'requests.completed')
                         dict_to_csv(request, filepath_requests_completed, request.keys())
                         logger.debug(f"C-FIND completed: {response_count} results in {request_duration:.2f}s")
@@ -981,6 +1050,17 @@ class SCU(object):
                         study_date = next((elem.split('=')[1] for elem in request['elements'] if elem.startswith('StudyDate=')), None)
                         logger.error(f"C-FIND failed for date range {study_date}: status=0x{status.Status:04X}")
                         batch_stats.record_failure()
+
+    def reject_find(self, request, error):
+        # Abort so pynetdicom stops reading and queueing the rest of the response
+        self.association.abort()
+        if self.pbar:
+            with self.pbar_lock:
+                self.pbar.update(1)
+        filepath_requests_failed = os.path.join(self.config['output']['directory'], 'requests.failed')
+        dict_to_csv(request, filepath_requests_failed, request.keys())
+        batch_stats.record_failure()
+        raise error
                 
                     
 
