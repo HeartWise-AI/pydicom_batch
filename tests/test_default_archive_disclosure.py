@@ -241,6 +241,8 @@ def _assert_universal_identifier(elements, dataset):
 
 
 def _requests_for(config):
+    # The shipped batch files are not in the repository; build requests from the configured elements.
+    config["request"].pop("elements_batch_file", None)
     requests = create_requests(config)
     if not requests:
         raise AssertionError(f"default {config['request']['type']} config produced no request")
