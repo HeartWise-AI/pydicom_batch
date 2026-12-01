@@ -308,7 +308,7 @@ sudo firewall-cmd --list-ports
 | "Could not establish association" | Check PACS hostname/port, verify AET is registered |
 | "C-ECHO failed" | PACS may be down or rejecting connections |
 | "CSV missing required columns" | Ensure CSV has `StudyInstanceUID` and `PatientID` |
-| Large response warnings | Date range too wide, use smaller intervals |
+| Large response warnings | A C-FIND date range returned more than 4500 results (archive limit is 5000). It is recorded in `requests.failed` as two smaller date ranges; re-run the same command to query them. A single day that still exceeds the limit stays failed: narrow it with other elements |
 | Slow throughput | Reduce threads, increase throttle_time |
 
 ## Acknowledgments

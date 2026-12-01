@@ -13,6 +13,7 @@ import concurrent.futures
 import numpy as np
 import inquirer
 import ast
+import re
 import threading
 import logging
 import logging.handlers
@@ -93,6 +94,9 @@ from pynetdicom.sop_class import (
 )
 
 continue_extraction = True
+
+# The archive returns at most 5000 C-FIND matches per query; above this count a final Success may be a truncated page.
+FIND_PAGE_LIMIT = 4500
 
 # Global statistics tracker
 class BatchStatistics:
@@ -415,6 +419,34 @@ def split_date_range(date_range):
         current_date = next_period
         
     return date_ranges
+
+def bisect_date_range(date_range):
+    """Split a date range string (YYYYMMDD-YYYYMMDD) into two halves. Returns None for a single day or any other format."""
+    match = re.fullmatch(r'(\d{8})-(\d{8})', date_range or '')
+    if not match:
+        return None
+    start_date = datetime.datetime.strptime(match.group(1), '%Y%m%d')
+    end_date = datetime.datetime.strptime(match.group(2), '%Y%m%d')
+    if end_date <= start_date:
+        return None
+    middle = start_date + datetime.timedelta(days=(end_date - start_date).days // 2)
+    return [
+        f"{start_date.strftime('%Y%m%d')}-{middle.strftime('%Y%m%d')}",
+        f"{(middle + datetime.timedelta(days=1)).strftime('%Y%m%d')}-{end_date.strftime('%Y%m%d')}",
+    ]
+
+def narrower_find_requests(request):
+    """Return the request split into two halves of its StudyDate range, or [request] if the range cannot be split."""
+    study_date = next((elem.split('=', 1)[1] for elem in request['elements'] if elem.startswith('StudyDate=')), None)
+    halves = bisect_date_range(study_date)
+    if halves is None:
+        return [request]
+    narrower = []
+    for half in halves:
+        half_request = request.copy()
+        half_request['elements'] = [f'StudyDate={half}' if elem.startswith('StudyDate=') else elem for elem in request['elements']]
+        narrower.append(half_request)
+    return narrower
 
 def group_rows_by_month(rows):
     """Group CSV rows by month (YYYYMM) based on StudyDate field.
@@ -967,14 +999,22 @@ class SCU(object):
                             self.pbar.update(1)
                     # Status Success, Warning, Cancel, Failure
                     request_duration = time.time() - request_start
-                    if status.Status in [0x0000]:
-                        if response_count > 4500:
-                            study_date = next((elem.split('=')[1] for elem in request['elements'] if elem.startswith('StudyDate=')), None)
-                            logger.warning(f"Large response count ({response_count}) for date range {study_date}. Consider using smaller date ranges (Limit is 5000).")
+                    if status.Status in [0x0000] and response_count <= FIND_PAGE_LIMIT:
                         filepath_requests_completed = os.path.join(self.config['output']['directory'], 'requests.completed')
                         dict_to_csv(request, filepath_requests_completed, request.keys())
                         logger.debug(f"C-FIND completed: {response_count} results in {request_duration:.2f}s")
                         batch_stats.record_success(request_duration)
+                    elif status.Status in [0x0000]:
+                        filepath_requests_failed = os.path.join(self.config['output']['directory'], 'requests.failed')
+                        narrower = narrower_find_requests(request)
+                        for narrower_request in narrower:
+                            dict_to_csv(narrower_request, filepath_requests_failed, narrower_request.keys())
+                        study_date = next((elem.split('=')[1] for elem in request['elements'] if elem.startswith('StudyDate=')), None)
+                        if len(narrower) > 1:
+                            logger.warning(f"C-FIND for date range {study_date} returned {response_count} results (Limit is 5000). Recorded as failed and split into smaller date ranges for retry.")
+                        else:
+                            logger.error(f"C-FIND for date range {study_date} returned {response_count} results (Limit is 5000) and cannot be split by StudyDate. Recorded as failed; narrow the query with other elements.")
+                        batch_stats.record_failure()
                     else:
                         filepath_requests_failed = os.path.join(self.config['output']['directory'], 'requests.failed')
                         dict_to_csv(request, filepath_requests_failed, request.keys())
