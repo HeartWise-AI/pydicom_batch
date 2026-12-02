@@ -11,6 +11,9 @@ from pydicom.dataset import Dataset
 from pynetdicom.apps.common import ElementPath
 import inquirer
 import shutil
+from move_tracker import move_tracker
+
+from dicom_tls import server_ssl_context
 
 from pydicom.uid import (
     ExplicitVRLittleEndian,
@@ -150,12 +153,15 @@ class SCP(object):
             if item is None:
                 q.task_done()
                 return
-            tmp_filename, tmp_ds = item
+            tmp_filename, tmp_ds, moves = item
+            committed = False
             try:
                 self.post_process(tmp_filename, tmp_ds)
+                committed = True
             except Exception as exc:
                 self.record_failed_instance(tmp_filename, tmp_ds, exc)
             finally:
+                move_tracker.resolve(moves, committed)
                 q.task_done()
 
     def post_process(self, tmp_filename, tmp_ds):
@@ -203,7 +209,8 @@ class SCP(object):
         temp_dir = os.path.join(self.config['output']['directory'],'tmp')
         os.makedirs(temp_dir, exist_ok = True)
         handlers = [(evt.EVT_C_STORE, self.handle_store), (evt.EVT_C_ECHO, self.handle_echo)]
-        self.scp = self.ae.start_server(('', self.config['local']['port']), block=False, evt_handlers=handlers)
+        self.scp = self.ae.start_server(('', self.config['local']['port']), block=False, evt_handlers=handlers,
+            ssl_context=server_ssl_context(self.config))
         self.start_file_writing_workers()
         self.accepting_stores = True
 
@@ -334,7 +341,7 @@ class SCP(object):
             try:
                 ds.save_as(filename, write_like_original=False)
                 self.file_count += 1
-                self.writing_queue.put((filename, ds))
+                self.writing_queue.put((filename, ds, move_tracker.receive(ds)))
                 status_ds.Status = 0x0000 # Success
             except IOError:
                 # Failed - Out of Resources - IOError
