@@ -1,5 +1,8 @@
-"""A C-MOVE counts as completed only when the SCP returns final Success and moved at least one image;
-a Success with no completed sub-operations is recorded as failed, so it is retried."""
+"""A C-MOVE counts as completed only when the local receiver commits an object.
+
+A final Success, including one that carries a positive NumberOfCompletedSuboperations,
+is recorded as failed when this move stored nothing. A Success with no completed
+sub-operations is failed as well."""
 
 import os
 import tempfile
@@ -43,11 +46,11 @@ class TestMoveCompletion(unittest.TestCase):
         return (os.path.exists(os.path.join(tmp, "requests.completed")),
                 os.path.exists(os.path.join(tmp, "requests.failed")))
 
-    def test_success_with_images_is_completed(self):
-        self.assertEqual(self.run_move([(status(0xFF00, 3), None), (status(0x0000, 5), None)]), (True, False))
+    def test_reported_count_without_a_stored_object_is_failed(self):
+        self.assertEqual(self.run_move([(status(0xFF00, 3), None), (status(0x0000, 5), None)]), (False, True))
 
-    def test_count_reported_only_on_pending_messages_counts(self):
-        self.assertEqual(self.run_move([(status(0xFF00, 2), None), (status(0x0000), None)]), (True, False))
+    def test_count_reported_only_on_pending_messages_without_a_stored_object_is_failed(self):
+        self.assertEqual(self.run_move([(status(0xFF00, 2), None), (status(0x0000), None)]), (False, True))
 
     def test_success_with_zero_images_is_failed(self):
         self.assertEqual(self.run_move([(status(0x0000, 0), None)]), (False, True))

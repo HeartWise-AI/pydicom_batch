@@ -13,14 +13,19 @@ import concurrent.futures
 import numpy as np
 import inquirer
 import ast
+import re
 import threading
 import logging
 import logging.handlers
 from collections import defaultdict
 from csv_safety import neutralize_row, restore_cell
+from dicom_tls import client_tls_args
+from move_tracker import move_tracker
 
 # Module logger
 logger = logging.getLogger('pydicom_batch')
+
+_csv_write_lock = threading.Lock()
 
 def setup_logging(output_dir, log_level=logging.INFO):
     """Setup logging with both file and console handlers.
@@ -81,6 +86,7 @@ def setup_logging(output_dir, log_level=logging.INFO):
 from pynetdicom import (
     AE, QueryRetrievePresentationContexts
 )
+from pynetdicom.transport import AssociationSocket
 
 from pynetdicom.sop_class import (
     PatientRootQueryRetrieveInformationModelFind,
@@ -98,6 +104,60 @@ continue_extraction = True
 class AssociationLost(Exception):
     """The association with the PACS could not be re-established."""
 
+
+MAX_PENDING_MATCHES = 5000
+MAX_FIELD_CHARACTERS = 4096
+# pynetdicom buffers a whole PDU and a whole DIMSE message before send_find sees it, so the bytes read
+# from the archive after each request are capped as well: room for every match to carry one field at
+# the size cap in 4-byte characters.
+MAX_RESPONSE_BYTES = MAX_PENDING_MATCHES * 4 * MAX_FIELD_CHARACTERS
+
+
+class ArchiveResponseRejected(ValueError):
+    pass
+
+
+def archive_response_rejected(what, limit, observed):
+    message = f"{observed} {what}, limit is {limit}"
+    logger.error(f"archive response rejected: {message}")
+    return ArchiveResponseRejected(message)
+
+
+def check_saved_cell(value, filepath):
+    if len(value) > MAX_FIELD_CHARACTERS:
+        raise archive_response_rejected(f"characters in a field of {filepath}", MAX_FIELD_CHARACTERS, len(value))
+
+
+class ResponseLimitedSocket(AssociationSocket):
+    """Refuses to read more than MAX_RESPONSE_BYTES from the peer since we last sent it a PDU.
+
+    pynetdicom sends and receives on the association's reactor thread, so the counter is never shared.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.received = 0
+        self.rejected = None
+
+    def send(self, bytestream):
+        self.received = 0
+        super().send(bytestream)
+
+    def recv(self, nr_bytes):
+        # pynetdicom handles the OSError as a closed connection, so a PDU body past the cap is never read
+        if self.received + nr_bytes > MAX_RESPONSE_BYTES:
+            self.rejected = archive_response_rejected('bytes received', MAX_RESPONSE_BYTES, self.received + nr_bytes)
+            raise OSError(str(self.rejected))
+        data = super().recv(nr_bytes)
+        self.received += len(data)
+        return data
+
+
+class ResponseLimitedAE(AE):
+    def _create_socket(self, assoc, address, tls_args):
+        sock = ResponseLimitedSocket(assoc, address=address)
+        sock.tls_args = tls_args
+        return sock
 
 # Global statistics tracker
 class BatchStatistics:
@@ -242,7 +302,7 @@ def preflight_check(config):
     # Check 1: C-ECHO to PACS
     logger.info(f"Testing PACS connectivity: {config['pacs']['hostname']}:{config['pacs']['port']}")
     
-    ae = AE(ae_title=config['local']['aet'])
+    ae = ResponseLimitedAE(ae_title=config['local']['aet'])
     ae.add_requested_context(Verification)
     ae.acse_timeout = 30
     ae.dimse_timeout = 30
@@ -252,7 +312,8 @@ def preflight_check(config):
         assoc = ae.associate(
             config['pacs']['hostname'],
             config['pacs']['port'],
-            ae_title=config['pacs']['aet']
+            ae_title=config['pacs']['aet'],
+            tls_args=client_tls_args(config)
         )
         
         if assoc.is_established:
@@ -362,6 +423,7 @@ def request_from_csv(filepath):
                 for key, value in row.items():
                     if key is not None:  # Skip None keys from malformed CSV
                         clean_row[key] = restore_cell(str(value)) if value is not None else ""
+                        check_saved_cell(clean_row[key], filepath)
                 rows.append(hashabledict(clean_row))
         return rows
     else:
@@ -369,14 +431,13 @@ def request_from_csv(filepath):
 
 def dict_to_csv(write_dict, filepath, fieldnames):
     write_dict = neutralize_row(write_dict)
-    if os.path.exists(filepath):
-        with open(filepath, 'a', newline='', ) as csvfile:
+    # Worker threads share these files: never truncate, and decide on the
+    # header from the opened handle while holding the lock.
+    with _csv_write_lock:
+        with open(filepath, 'a', newline='') as csvfile:
             writer = csv.DictWriter(csvfile, fieldnames=sorted(fieldnames), dialect='excel')
-            writer.writerow(write_dict)
-    else:
-        with open(filepath, 'w', newline='') as csvfile:
-            writer = csv.DictWriter(csvfile, fieldnames=sorted(fieldnames), dialect='excel')
-            writer.writeheader()
+            if os.fstat(csvfile.fileno()).st_size == 0:
+                writer.writeheader()
             writer.writerow(write_dict)
 
 def request_key(request):
@@ -434,6 +495,36 @@ def create_dataset(request):
     except Exception as exc:
         raise exc
     return ds
+
+SINGLE_UID = re.compile(r'[0-9]+(\.[0-9]+)+')
+
+# Unique keys that must each hold one UID at a given move level. Empty values, wildcards and UID lists are
+# universal or multi-value matchers and would pull studies outside the requested cohort.
+MOVE_LEVEL_UNIQUE_KEYS = {
+    'STUDY': ['StudyInstanceUID'],
+    'SERIES': ['StudyInstanceUID', 'SeriesInstanceUID'],
+    'IMAGE': ['StudyInstanceUID', 'SeriesInstanceUID', 'SOPInstanceUID'],
+}
+
+
+def move_identifier_error(identifier):
+    """Return why a C-MOVE identifier is not scoped to specific objects, or None if it is."""
+    level = str(identifier.get('QueryRetrieveLevel', '')).strip().upper()
+    if level not in MOVE_LEVEL_UNIQUE_KEYS:
+        return f'unsupported QueryRetrieveLevel {level!r}'
+    for keyword in MOVE_LEVEL_UNIQUE_KEYS[level]:
+        if keyword not in identifier or identifier[keyword].VM != 1:
+            return f'{keyword} is not a single UID'
+        value = str(identifier[keyword].value)
+        if len(value) > 64 or not SINGLE_UID.fullmatch(value):
+            return f'{keyword} is not a single UID'
+    if 'PatientID' in identifier:
+        element = identifier['PatientID']
+        value = str(element.value) if element.VM == 1 else ''
+        if not value.strip() or any(c in value for c in '*?\\'):
+            return 'PatientID is empty or a wildcard'
+    return None
+
 
 def split_date_range(date_range):
     """Split a date range string (YYYYMMDD-YYYYMMDD) into 5-day intervals"""
@@ -597,7 +688,9 @@ def create_requests(config):
                 for row in sorted_rows:
                     row_request = config['request'].copy()
                     for key in row:
-                        row_request['elements'] = add_element_to_list(row_request['elements'], key, restore_cell(row[key]))
+                        value = restore_cell(row[key])
+                        check_saved_cell(str(value), config['request']['elements_batch_file'])
+                        row_request['elements'] = add_element_to_list(row_request['elements'], key, value)
                     row_request['elements'] = sorted(row_request['elements'])
                     requests.append(row_request)
         else:
@@ -861,6 +954,7 @@ class SCU(object):
     """
     def __init__(self, config):
         self.config = config
+        self.tls_args = client_tls_args(config)
         self.ae = self.create_ae()
         self.query_model = self.create_query_model()
         self.pbar = None
@@ -868,7 +962,7 @@ class SCU(object):
         
     def create_ae(self):
         # Create application entity
-        ae = AE(ae_title=self.config['local']['aet'])
+        ae = ResponseLimitedAE(ae_title=self.config['local']['aet'])
 
         # Set timeouts
         ae.acse_timeout = 300
@@ -891,7 +985,8 @@ class SCU(object):
         return self.ae.associate(self.config['pacs']['hostname'], 
             self.config['pacs']['port'],  
             ae_title=self.config['pacs']['aet'],
-            max_pdu=16382)
+            max_pdu=16382,
+            tls_args=self.tls_args)
 
     def wait_until_scheduled_time(self):
         
@@ -960,6 +1055,8 @@ class SCU(object):
                 except AssociationLost:
                     record_failed_requests(self.config, requests[index:])
                     return
+                except ArchiveResponseRejected:
+                    pass
                 time.sleep(request['throttle_time'])
         self.association.release()
         
@@ -988,6 +1085,12 @@ class SCU(object):
                 if status and status.Status in [0xFF00, 0xFF01]:
                     # Status pending
                     response_count += 1
+                    if response_count > MAX_PENDING_MATCHES:
+                        self.reject_find(request, archive_response_rejected('pending matches', MAX_PENDING_MATCHES, response_count))
+                    for elem in rsp_identifier:
+                        size = len(str(elem.value))
+                        if size > MAX_FIELD_CHARACTERS:
+                            self.reject_find(request, archive_response_rejected(f'{elem.keyword or elem.tag} characters', MAX_FIELD_CHARACTERS, size))
                     # Apply description filters if enabled
                     should_save = True
                     if 'description_filter' in self.config['request'] and self.config['request']['description_filter']['enabled']:
@@ -1016,6 +1119,8 @@ class SCU(object):
                         path = os.path.join(self.config['output']['directory'], self.config['output']['database_file'])
                         dataset_to_csv(rsp_identifier, path, keywords)
                 else:
+                    if not status and self.association.dul.socket.rejected is not None:
+                        self.reject_find(request, self.association.dul.socket.rejected)
                     if self.pbar:
                         with self.pbar_lock:  # Use lock when updating the progress bar
                             self.pbar.update(1)
@@ -1024,7 +1129,7 @@ class SCU(object):
                     if status and status.Status in [0x0000]:
                         if response_count > 4500:
                             study_date = next((elem.split('=')[1] for elem in request['elements'] if elem.startswith('StudyDate=')), None)
-                            logger.warning(f"Large response count ({response_count}) for date range {study_date}. Consider using smaller date ranges (Limit is 5000).")
+                            logger.warning(f"Large response count ({response_count}) for date range {study_date}. Consider using smaller date ranges (Limit is {MAX_PENDING_MATCHES}).")
                         filepath_requests_completed = os.path.join(self.config['output']['directory'], 'requests.completed')
                         dict_to_csv(request, filepath_requests_completed, request.keys())
                         logger.debug(f"C-FIND completed: {response_count} results in {request_duration:.2f}s")
@@ -1036,6 +1141,17 @@ class SCU(object):
                         status_text = f"0x{status.Status:04X}" if status else "none (association aborted or timed out)"
                         logger.error(f"C-FIND failed for date range {study_date}: status={status_text}")
                         batch_stats.record_failure()
+
+    def reject_find(self, request, error):
+        # Abort so pynetdicom stops reading and queueing the rest of the response
+        self.association.abort()
+        if self.pbar:
+            with self.pbar_lock:
+                self.pbar.update(1)
+        filepath_requests_failed = os.path.join(self.config['output']['directory'], 'requests.failed')
+        dict_to_csv(request, filepath_requests_failed, request.keys())
+        batch_stats.record_failure()
+        raise error
                 
                     
 
@@ -1054,20 +1170,30 @@ class SCU(object):
         study_uid = next((elem.split('=')[1] for elem in request['elements'] if elem.startswith('StudyInstanceUID=')), 'unknown')
         patient_id = next((elem.split('=')[1] for elem in request['elements'] if elem.startswith('PatientID=')), 'unknown')
 
+        scope_error = move_identifier_error(identifier)
+        if scope_error:
+            if self.pbar:
+                with self.pbar_lock:
+                    self.pbar.update(1)
+            filepath_requests_failed = os.path.join(self.config['output']['directory'], 'requests.failed')
+            dict_to_csv(request, filepath_requests_failed, request.keys())
+            logger.error(f"C-MOVE refused: PatientID={patient_id}, StudyUID={study_uid[:30]}..., {scope_error}")
+            batch_stats.record_failure()
+            return
+
         for attempt in range(max_retries + 1):
             if not self.association.is_established:
                 self.retry_association()
             if self.association.is_established:
+                move = move_tracker.begin(identifier)
                 try:
                     responses = self.association.send_c_move(identifier, self.config['local']['aet'], self.query_model)
-                    completed_subops = 0
+                    reported_subops = 0
                     for (status, rsp_identifier) in responses:
-                        # Completed sub-operations over every response (pending and final): some SCPs report
-                        # the count only on pending messages.
                         if status:
                             count = getattr(status, 'NumberOfCompletedSuboperations', None)
                             if count is not None:
-                                completed_subops = max(completed_subops, int(count))
+                                reported_subops = max(reported_subops, int(count))
                         if status and status.Status in [0xFF00]:
                             # Status pending
                             pass
@@ -1083,10 +1209,12 @@ class SCU(object):
                             
                             request_duration = time.time() - request_start
 
-                            # Complete only with a final Success AND at least one image moved. A 0x0000 with no
-                            # completed sub-operations (destination outage, offline objects) goes to failed, so it
-                            # is retried instead of silently counting as done with 0 images (DeepEcho 2020/2021).
-                            if status.Status in [0x0000] and completed_subops > 0:
+                            # Complete only with a final Success AND at least one object of this move written by
+                            # the local storage SCP. The archive's completed sub-operation count is not evidence:
+                            # a 0x0000 with nothing stored here (destination outage, offline objects, a peer that
+                            # reports images it never sent) goes to failed, so it is retried (DeepEcho 2020/2021).
+                            stored = move_tracker.wait_committed(move) if status.Status in [0x0000] else 0
+                            if stored > 0:
                                 filepath_requests_completed = os.path.join(self.config['output']['directory'], 'requests.completed')
                                 dict_to_csv(request, filepath_requests_completed, request.keys())
                                 logger.debug(f"C-MOVE completed: PatientID={patient_id}, StudyUID={study_uid[:30]}... ({request_duration:.2f}s)")
@@ -1104,7 +1232,10 @@ class SCU(object):
                                 else:
                                     filepath_requests_failed = os.path.join(self.config['output']['directory'], 'requests.failed')
                                     dict_to_csv(request, filepath_requests_failed, request.keys())
-                                    logger.error(f"C-MOVE failed: PatientID={patient_id}, StudyUID={study_uid[:30]}..., status=0x{status.Status:04X}")
+                                    if status.Status in [0x0000]:
+                                        logger.error(f"C-MOVE failed: PatientID={patient_id}, StudyUID={study_uid[:30]}..., archive reported {reported_subops} completed sub-operations but no object was stored locally")
+                                    else:
+                                        logger.error(f"C-MOVE failed: PatientID={patient_id}, StudyUID={study_uid[:30]}..., status=0x{status.Status:04X}")
                                     batch_stats.record_failure()
                                     return  # Permanent failure, exit
                     else:
@@ -1124,6 +1255,8 @@ class SCU(object):
                         dict_to_csv(request, filepath_requests_failed, request.keys())
                         batch_stats.record_failure()
                         return
+                finally:
+                    move_tracker.end(move)
 
 
 
