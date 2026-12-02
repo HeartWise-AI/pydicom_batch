@@ -10,6 +10,7 @@ from pydicom.dataset import Dataset
 from pynetdicom.apps.common import ElementPath
 import inquirer
 import shutil
+from move_tracker import move_tracker
 
 from dicom_tls import server_ssl_context
 
@@ -139,25 +140,30 @@ class SCP(object):
 
     def write_file(self, i, q):
         while True:
-            tmp_filename, tmp_ds = q.get()
-            # Anonymize file if enabled
-            if self.anonymization_enabled:
-                os.system(self.anon_cmd(tmp_filename))
-                ds = dcmread(tmp_filename)
-            else:
-                ds = tmp_ds
-            # Apply decompression if enabled
-            if self.config['output']['decompress']:
-                ds.decompress()
-                ds.save_as(tmp_filename, write_like_original=False)
-            # Move file to desired directory_structure 
-            dir_structure = self.config['output']['directory_structure'].split('/')
-            dir_structure = [str(ds[ElementPath(x).tag].value) for x in dir_structure if x]
-            filename = str(ds[ElementPath(self.config['output']['filename']).tag].value) + '.dcm'
-            filedir = os.path.join(self.config['output']['directory'], *dir_structure)
-            filepath = os.path.join(filedir, filename)
-            os.makedirs(filedir, exist_ok = True)
-            shutil.move(tmp_filename, filepath)
+            tmp_filename, tmp_ds, moves = q.get()
+            committed = False
+            try:
+                # Anonymize file if enabled
+                if self.anonymization_enabled:
+                    os.system(self.anon_cmd(tmp_filename))
+                    ds = dcmread(tmp_filename)
+                else:
+                    ds = tmp_ds
+                # Apply decompression if enabled
+                if self.config['output']['decompress']:
+                    ds.decompress()
+                    ds.save_as(tmp_filename, write_like_original=False)
+                # Move file to desired directory_structure 
+                dir_structure = self.config['output']['directory_structure'].split('/')
+                dir_structure = [str(ds[ElementPath(x).tag].value) for x in dir_structure if x]
+                filename = str(ds[ElementPath(self.config['output']['filename']).tag].value) + '.dcm'
+                filedir = os.path.join(self.config['output']['directory'], *dir_structure)
+                filepath = os.path.join(filedir, filename)
+                os.makedirs(filedir, exist_ok = True)
+                shutil.move(tmp_filename, filepath)
+                committed = True
+            finally:
+                move_tracker.resolve(moves, committed)
             q.task_done()
 
     def start_file_writing_workers(self):
@@ -291,7 +297,7 @@ class SCP(object):
         try:
             ds.save_as(filename, write_like_original=False)
             self.file_count += 1
-            self.writing_queue.put((filename, ds))
+            self.writing_queue.put((filename, ds, move_tracker.receive(ds)))
             status_ds.Status = 0x0000 # Success
         except IOError:
             # Failed - Out of Resources - IOError

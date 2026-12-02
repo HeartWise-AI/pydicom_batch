@@ -20,6 +20,7 @@ import logging.handlers
 from collections import defaultdict
 from csv_safety import neutralize_row, restore_cell
 from dicom_tls import client_tls_args
+from move_tracker import move_tracker
 
 # Module logger
 logger = logging.getLogger('pydicom_batch')
@@ -1131,16 +1132,15 @@ class SCU(object):
         
         for attempt in range(max_retries + 1):
             if self.association.is_established:
+                move = move_tracker.begin(identifier)
                 try:
                     responses = self.association.send_c_move(identifier, self.config['local']['aet'], self.query_model)
-                    completed_subops = 0
+                    reported_subops = 0
                     for (status, rsp_identifier) in responses:
-                        # Completed sub-operations over every response (pending and final): some SCPs report
-                        # the count only on pending messages.
                         if status:
                             count = getattr(status, 'NumberOfCompletedSuboperations', None)
                             if count is not None:
-                                completed_subops = max(completed_subops, int(count))
+                                reported_subops = max(reported_subops, int(count))
                         if status and status.Status in [0xFF00]:
                             # Status pending
                             pass
@@ -1156,10 +1156,12 @@ class SCU(object):
                             
                             request_duration = time.time() - request_start
 
-                            # Complete only with a final Success AND at least one image moved. A 0x0000 with no
-                            # completed sub-operations (destination outage, offline objects) goes to failed, so it
-                            # is retried instead of silently counting as done with 0 images (DeepEcho 2020/2021).
-                            if status.Status in [0x0000] and completed_subops > 0:
+                            # Complete only with a final Success AND at least one object of this move written by
+                            # the local storage SCP. The archive's completed sub-operation count is not evidence:
+                            # a 0x0000 with nothing stored here (destination outage, offline objects, a peer that
+                            # reports images it never sent) goes to failed, so it is retried (DeepEcho 2020/2021).
+                            stored = move_tracker.wait_committed(move) if status.Status in [0x0000] else 0
+                            if stored > 0:
                                 filepath_requests_completed = os.path.join(self.config['output']['directory'], 'requests.completed')
                                 dict_to_csv(request, filepath_requests_completed, request.keys())
                                 logger.debug(f"C-MOVE completed: PatientID={patient_id}, StudyUID={study_uid[:30]}... ({request_duration:.2f}s)")
@@ -1177,7 +1179,10 @@ class SCU(object):
                                 else:
                                     filepath_requests_failed = os.path.join(self.config['output']['directory'], 'requests.failed')
                                     dict_to_csv(request, filepath_requests_failed, request.keys())
-                                    logger.error(f"C-MOVE failed: PatientID={patient_id}, StudyUID={study_uid[:30]}..., status=0x{status.Status:04X}")
+                                    if status.Status in [0x0000]:
+                                        logger.error(f"C-MOVE failed: PatientID={patient_id}, StudyUID={study_uid[:30]}..., archive reported {reported_subops} completed sub-operations but no object was stored locally")
+                                    else:
+                                        logger.error(f"C-MOVE failed: PatientID={patient_id}, StudyUID={study_uid[:30]}..., status=0x{status.Status:04X}")
                                     batch_stats.record_failure()
                                     return  # Permanent failure, exit
                     else:
@@ -1197,6 +1202,8 @@ class SCU(object):
                         dict_to_csv(request, filepath_requests_failed, request.keys())
                         batch_stats.record_failure()
                         return
+                finally:
+                    move_tracker.end(move)
 
 
 
