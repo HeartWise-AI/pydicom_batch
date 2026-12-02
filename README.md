@@ -74,6 +74,10 @@ common:
   local:
     port: 4000                   # Local port for receiving images
     aet: MY_AET                  # Your Application Entity Title
+  security:                      # Required: every association uses TLS
+    ca_file: config/tls/pacs-ca.pem        # CA that signed the PACS certificate
+    cert_file: config/tls/storage-scp.pem  # Certificate the local storage SCP presents
+    key_file: config/tls/storage-scp.key
   schedule:
     enabled: false               # Enable scheduled extraction windows
     start_time: '18:30'
@@ -113,6 +117,15 @@ c-move:
     filename: SOPInstanceUID
     decompress: false
 ```
+
+### TLS
+
+Associations carry patient identifiers and images, so the C-ECHO check, C-FIND, C-MOVE and the local storage SCP only run over TLS. The tool refuses to start when `common.security` is missing.
+
+- `ca_file`: CA that signed the PACS certificate. The certificate must be valid for `pacs.hostname`; an untrusted or mismatched certificate fails the pre-flight check.
+- `cert_file` / `key_file`: certificate and key the storage SCP presents to the PACS (C-MOVE only). Configure the PACS to send to this AE over TLS and to trust this certificate.
+
+If the PACS only speaks plain DICOM, terminate TLS in front of it (for example with a TLS proxy on the PACS host) rather than sending cleartext across the network. Keep certificates and keys out of git; `config/` is gitignored except the template.
 
 ## Features In-Depth
 
@@ -282,7 +295,8 @@ pydicom-batch-v2/
 │   ├── studies.csv      # C-FIND results
 │   ├── requests.whole   # All requests
 │   ├── requests.completed
-│   └── requests.failed
+│   ├── requests.failed
+│   └── instances.failed # Received files that failed anonymization/post-processing (not kept)
 ├── logs/
 │   └── pydicom_batch_YYYYMMDD.log
 └── requirements.txt
@@ -308,7 +322,7 @@ sudo firewall-cmd --list-ports
 | "Could not establish association" | Check PACS hostname/port, verify AET is registered |
 | "C-ECHO failed" | PACS may be down or rejecting connections |
 | "CSV missing required columns" | Ensure CSV has `StudyInstanceUID` and `PatientID` |
-| Large response warnings | Date range too wide, use smaller intervals |
+| Large response warnings | A C-FIND date range returned more than 4500 results (archive limit is 5000). It is recorded in `requests.failed` as two smaller date ranges; re-run the same command to query them. A single day that still exceeds the limit stays failed: narrow it with other elements |
 | Slow throughput | Reduce threads, increase throttle_time |
 
 ## Acknowledgments
