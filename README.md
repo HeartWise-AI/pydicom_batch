@@ -295,7 +295,8 @@ pydicom-batch-v2/
 │   ├── studies.csv      # C-FIND results
 │   ├── requests.whole   # All requests
 │   ├── requests.completed
-│   └── requests.failed
+│   ├── requests.failed
+│   └── instances.failed # Received files that failed anonymization/post-processing (not kept)
 ├── logs/
 │   └── pydicom_batch_YYYYMMDD.log
 └── requirements.txt
