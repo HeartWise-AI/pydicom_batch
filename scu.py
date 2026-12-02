@@ -706,25 +706,29 @@ def compare_monthly_progress(config):
 def create_requests(config):
     requests = []
     if 'elements_batch_file' in config['request']:
-        if os.path.exists(config['request']['elements_batch_file']):
-            with open(config['request']['elements_batch_file'], newline='') as csvfile:
-                reader = csv.DictReader(csvfile, dialect='excel')
-                all_rows = list(reader)
-                
-                # Group rows by month for chronological processing (C-MOVE)
-                sorted_rows = group_rows_by_month(all_rows)
-                logger.info(f"Processing {len(sorted_rows)} studies grouped by month (chronological order)")
-                
-                for row in sorted_rows:
-                    row_request = config['request'].copy()
-                    for key in row:
-                        value = restore_cell(row[key])
-                        check_saved_cell(str(value), config['request']['elements_batch_file'])
-                        row_request['elements'] = add_element_to_list(row_request['elements'], key, value)
-                    row_request['elements'] = sorted(row_request['elements'])
-                    requests.append(row_request)
-        else:
-            requests.append(config['request'])
+        batch_file = config['request']['elements_batch_file']
+        # No fallback to the unfiltered request: a capped archive answers that unsplit query with one page and Success.
+        try:
+            csvfile = open(batch_file, newline='')
+        except OSError as e:
+            logger.critical(f"Batch file could not be opened: {batch_file} ({e}). No requests were sent.")
+            sys.exit(1)
+        with csvfile:
+            reader = csv.DictReader(csvfile, dialect='excel')
+            all_rows = list(reader)
+            
+            # Group rows by month for chronological processing (C-MOVE)
+            sorted_rows = group_rows_by_month(all_rows)
+            logger.info(f"Processing {len(sorted_rows)} studies grouped by month (chronological order)")
+            
+            for row in sorted_rows:
+                row_request = config['request'].copy()
+                for key in row:
+                    value = restore_cell(row[key])
+                    check_saved_cell(str(value), batch_file)
+                    row_request['elements'] = add_element_to_list(row_request['elements'], key, value)
+                row_request['elements'] = sorted(row_request['elements'])
+                requests.append(row_request)
     else:
         # Find StudyDate element and split into weekly intervals if present
         study_date_element = None

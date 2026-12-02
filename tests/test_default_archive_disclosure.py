@@ -6,6 +6,7 @@ entity title, site, or project. They pass once those values are placeholders
 and the operator config filename is gitignored.
 """
 
+import os
 import ipaddress
 import logging
 import re
@@ -244,6 +245,11 @@ def _assert_universal_identifier(elements, dataset):
 
 
 def _requests_for(config):
+    # The shipped batch files are not in the repository; build requests from the configured elements
+    # unless the test supplied its own batch file.
+    batch_file = config["request"].get("elements_batch_file")
+    if batch_file and not os.path.exists(batch_file):
+        config["request"].pop("elements_batch_file")
     requests = create_requests(config)
     if not requests:
         raise AssertionError(f"default {config['request']['type']} config produced no request")
