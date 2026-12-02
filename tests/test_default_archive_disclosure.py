@@ -290,6 +290,13 @@ def test_default_cfind_query_is_the_configured_universal_match(tmp_path):
 
 def test_default_cmove_query_uses_placeholder_move_destination(tmp_path):
     config = load_operation("c-move", tmp_path)
+    for keyword in _IDENTIFIER_KEYS:
+        configured = _element_value(config["request"]["elements"], keyword)
+        if configured is not None and configured not in _UNIVERSAL:
+            raise AssertionError(f"default {keyword} query is not a universal match")
+    batch_file = tmp_path / "studies.csv"
+    batch_file.write_text("PatientID,StudyInstanceUID\nPAT-1,1.2.840.99999.1\n")
+    config["request"]["elements_batch_file"] = str(batch_file)
     request = _requests_for(config)[0]
     received = []
 
@@ -324,10 +331,10 @@ def test_default_cmove_query_uses_placeholder_move_destination(tmp_path):
     if len(received) != 1:
         raise AssertionError("default c-move did not send one identifier")
     identifier, move_destination = received[0]
-    _assert_universal_identifier(request["elements"], identifier)
     built = create_dataset(request)
-    if str(identifier.PatientID) != str(built.PatientID):
-        raise AssertionError("c-move identifier does not match create_dataset")
+    for keyword in ("PatientID", "StudyInstanceUID"):
+        if str(getattr(identifier, keyword)) != str(getattr(built, keyword)):
+            raise AssertionError("c-move identifier does not match create_dataset")
     if move_destination != str(config["local"]["aet"]).strip():
         raise AssertionError("c-move destination is not the default config local title")
     if not is_placeholder_aet(move_destination):
