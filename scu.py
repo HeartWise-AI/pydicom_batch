@@ -24,6 +24,8 @@ from dicom_tls import client_tls_args
 # Module logger
 logger = logging.getLogger('pydicom_batch')
 
+_csv_write_lock = threading.Lock()
+
 def setup_logging(output_dir, log_level=logging.INFO):
     """Setup logging with both file and console handlers.
     
@@ -367,14 +369,13 @@ def request_from_csv(filepath):
 
 def dict_to_csv(write_dict, filepath, fieldnames):
     write_dict = neutralize_row(write_dict)
-    if os.path.exists(filepath):
-        with open(filepath, 'a', newline='', ) as csvfile:
+    # Worker threads share these files: never truncate, and decide on the
+    # header from the opened handle while holding the lock.
+    with _csv_write_lock:
+        with open(filepath, 'a', newline='') as csvfile:
             writer = csv.DictWriter(csvfile, fieldnames=sorted(fieldnames), dialect='excel')
-            writer.writerow(write_dict)
-    else:
-        with open(filepath, 'w', newline='') as csvfile:
-            writer = csv.DictWriter(csvfile, fieldnames=sorted(fieldnames), dialect='excel')
-            writer.writeheader()
+            if os.fstat(csvfile.fileno()).st_size == 0:
+                writer.writeheader()
             writer.writerow(write_dict)
 
 def add_element_to_list(element_list, key, value):
