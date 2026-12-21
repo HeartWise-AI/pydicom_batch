@@ -1,0 +1,56 @@
+common:
+  pacs:
+    hostname: pacs.example.com
+    port: 104
+    aet: PACS_AET
+  local:
+    port: 4000
+    aet: MY_AET
+  security: # TLS is required for every association. There is no cleartext mode.
+    ca_file: config/tls/pacs-ca.pem # CA that signed the PACS certificate. The certificate must be valid for pacs.hostname.
+    cert_file: config/tls/storage-scp.pem # Certificate the local storage SCP presents to the PACS during C-MOVE.
+    key_file: config/tls/storage-scp.key
+  schedule:
+    enabled: True # pauses between requests only; cmove_loop.sh also starts cycles only in this window
+    start_time: '16:00'
+    end_time: '7:30'
+    timezone: America/New_York
+
+
+# One config per year: /data/echo/<YEAR>/. Generate them from this file (sed the year) and run years one at a time:
+# the local port allows only one pull at a time (docs/long-running-pulls.md, rule 5).
+c-find:
+  threads: 8
+  throttle_time: 0
+  model: study
+  elements:
+    - PatientID=*
+    - StudyDate=20150101-20151231
+    - AccessionNumber=*
+    - StudyInstanceUID=*
+    - StudyDescription=*
+    - ModalitiesInStudy=US
+    - QueryRetrieveLevel=STUDY
+  output:
+    directory: /data/echo/2015
+    database_file: /data/echo/2015/cfind_all.csv
+
+c-move:
+  threads: 10 # 10 was the stable maximum; use 2 for years on the archive's slow tier
+  throttle_time: 0
+  model: study
+  elements_batch_file: /data/echo/2015/pending.csv
+  elements:
+    - PatientID=*
+    - StudyInstanceUID=*
+    - QueryRetrieveLevel=STUDY
+  output:
+    directory: /data/echo/2015
+    database_file: /data/echo/2015/database.csv
+    directory_structure: PatientID/StudyInstanceUID/SeriesInstanceUID # not PatientID/StudyInstanceUID + InstanceNumber: that overwrites files
+    filename: SOPInstanceUID
+    decompress: False # keep pixels as stored; convert to video in a separate job
+  anonymization:
+    enabled: False
+    script: config/sample-dicom-anonymizer.script
+    lookup_table: config/sample-lookup-table.properties

@@ -1,0 +1,55 @@
+common:
+  pacs:
+    hostname: pacs.example.com
+    port: 104
+    aet: PACS_AET
+  local:
+    port: 4000
+    aet: MY_AET
+  security: # TLS is required for every association. There is no cleartext mode.
+    ca_file: config/tls/pacs-ca.pem # CA that signed the PACS certificate. The certificate must be valid for pacs.hostname.
+    cert_file: config/tls/storage-scp.pem # Certificate the local storage SCP presents to the PACS during C-MOVE.
+    key_file: config/tls/storage-scp.key
+  schedule:
+    enabled: True # pauses between requests only; cmove_loop.sh also starts cycles only in this window
+    start_time: '17:00'
+    end_time: '7:30'
+    timezone: America/New_York
+
+
+c-find: # step 1: every XA study of the year, in automatic 5-day chunks
+  threads: 8
+  throttle_time: 0
+  model: study
+  elements:
+    - PatientID=*
+    - StudyDate=20260101-20261231
+    - PatientName=*
+    - AccessionNumber=*
+    - StudyInstanceUID=*
+    - StudyDescription=*
+    - ModalitiesInStudy=XA
+    - QueryRetrieveLevel=STUDY
+  output:
+    directory: /data/angio_2026
+    database_file: /data/angio_2026/cfind_all.csv
+
+c-move: # step 3: run by tools/cmove_loop.sh, never by hand in a loop
+  threads: 8
+  throttle_time: 0
+  model: study
+  elements_batch_file: /data/angio_2026/pending.csv # written by tools/make_pending.py before every cycle
+  elements:
+    - PatientID=*
+    - StudyInstanceUID=*
+    - QueryRetrieveLevel=STUDY
+  output:
+    directory: /data/angio_2026
+    database_file: /data/angio_2026/database.csv
+    directory_structure: PatientID/StudyInstanceUID/SeriesInstanceUID
+    filename: SOPInstanceUID
+    decompress: False
+  anonymization:
+    enabled: False
+    script: config/sample-dicom-anonymizer.script
+    lookup_table: config/sample-lookup-table.properties
