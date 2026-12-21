@@ -43,6 +43,14 @@ while true; do
   [ -e "$OUT/STOP" ] && { log "STOP flag present - exiting"; break; }
   in_window || { sleep 300; continue; }
   pending || { log "nothing pending - done"; break; }
+  # If requests.failed exists, main.py retries ONLY those requests and ignores the pending batch file,
+  # so the loop would spin on a few failed studies and stop after 3 quick cycles. Archive it: its
+  # studies are not in done_studies.txt, so they stay pending and normal cycles retry them.
+  if [ -f "$OUT/requests.failed" ]; then
+    mkdir -p "$OUT/logs/failed_archive"
+    mv "$OUT/requests.failed" "$OUT/logs/failed_archive/requests.failed.$(date +%Y%m%d_%H%M%S)"
+    log "archived requests.failed (its studies stay pending)"
+  fi
   port_busy && { log "port $PORT is busy (another pull?) - waiting"; sleep 300; continue; }
   before=$(done_n); t0=$(date +%s)
   timeout -k 30 "$CYCLE" "$PY" -u main.py -c "$CONFIG" -o c-move >> "$LOG" 2>&1; rc=$?
