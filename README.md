@@ -279,6 +279,21 @@ options:
   -o, --output OUTPUT   Output CSV file (default: stdout)
 ```
 
+## Long-running pulls (thousands of studies, several nights)
+
+`main.py -o c-move` starts every run in overwrite mode, so it can't resume a long pull by itself. For anything that takes more than one sitting, read [docs/long-running-pulls.md](docs/long-running-pulls.md). It has 23 rules learned from the HeartWise echo (2009–2025) and angiography (2026) pulls, and a checklist. The tools that apply them:
+
+| Tool | What it does |
+| --- | --- |
+| `tools/select_studies.py` | C-FIND results to master list; keeps studies with an empty description by accession prefix or report patient |
+| `tools/make_pending.py` | Before each cycle: master minus done studies, saved outside the library's overwrite |
+| `tools/cmove_loop.sh` | tmux supervisor: 3 h cycles, PACS window, port check, crash backoff, stop flag, stop when a cycle gains nothing |
+| `tools/reorganize_tmp.py` | Moves files killed cycles left in `tmp/`; never moves truncated files or overwrites |
+| `tools/verify_on_disk.py` | Done studies that have no files on disk |
+| `tools/pull_status.sh` | One-line status from line counts (no recursive `find`) |
+
+Worked setups: [examples/angio_xa](examples/angio_xa) (one year of coronary angiograms) and [examples/echo_us](examples/echo_us) (a multi-year echo archive).
+
 ## Project Structure
 
 ```
@@ -288,6 +303,9 @@ pydicom-batch-v2/
 ├── scu.py               # DICOM SCU (query/retrieve operations)
 ├── scp.py               # DICOM SCP (receive images)
 ├── retry_failed.py      # Convert requests.failed to retry CSV
+├── tools/               # Long-pull helpers (docs/long-running-pulls.md)
+├── examples/            # angio_xa/, echo_us/: worked long-pull setups
+├── docs/
 ├── config/
 │   ├── dicom-template.yml   # Placeholder template
 │   └── dicom.yml        # Your configuration (gitignored)
