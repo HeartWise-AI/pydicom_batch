@@ -57,9 +57,16 @@ def move_one(args):
         return f"error:{type(e).__name__}", path
 
 
+def age(path, now):
+    try:
+        return now - os.path.getmtime(path)
+    except FileNotFoundError:  # a live writer moved it after the listing
+        return -1
+
+
 def run(out_dir, layout, filename, min_age, workers):
     now = time.time()
-    files = [f for f in glob.glob(os.path.join(out_dir, "tmp", "*.dcm")) if now - os.path.getmtime(f) >= min_age]
+    files = [f for f in glob.glob(os.path.join(out_dir, "tmp", "*.dcm")) if age(f, now) >= min_age]
     if not files:
         return {}
     with Pool(workers) as pool:
