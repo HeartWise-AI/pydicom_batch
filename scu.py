@@ -442,6 +442,16 @@ def dict_to_csv(write_dict, filepath, fieldnames):
                 writer.writeheader()
             writer.writerow(write_dict)
 
+def dicts_to_csv(write_dicts, filepath):
+    """Write a new CSV in one open. One open per row costs seconds each on a busy NFS share."""
+    if not write_dicts:
+        return
+    with _csv_write_lock:
+        with open(filepath, 'w', newline='') as csvfile:
+            writer = csv.DictWriter(csvfile, fieldnames=sorted(write_dicts[0].keys()), dialect='excel')
+            writer.writeheader()
+            writer.writerows(neutralize_row(write_dict) for write_dict in write_dicts)
+
 def request_key(request):
     elements = request['elements']
     if isinstance(elements, str):
@@ -765,8 +775,7 @@ def create_requests(config):
     if os.path.exists(filepath_requests_failed):
         os.remove(filepath_requests_failed)
 
-    for request in requests:
-        dict_to_csv(request, filepath_requests, request.keys())
+    dicts_to_csv(requests, filepath_requests)
 
     return requests
 
