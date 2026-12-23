@@ -25,6 +25,11 @@ def write_completed(out, uids):
             f.write(f"\"['PatientID=1', 'QueryRetrieveLevel=STUDY', 'StudyInstanceUID={u}']\",study\n")
 
 
+def store(out, pid, uid):
+    os.makedirs(os.path.join(out, pid, uid, "S"), exist_ok=True)
+    open(os.path.join(out, pid, uid, "S", "x.dcm"), "w").close()
+
+
 class MakePending(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
@@ -38,6 +43,8 @@ class MakePending(unittest.TestCase):
         return make_pending.main(["--out-dir", self.d, "--master", self.master, "--pending", self.pending])
 
     def test_done_studies_survive_the_library_deleting_requests_completed(self):
+        store(self.d, "1", "1.1")
+        store(self.d, "2", "1.2")
         write_completed(self.d, ["1.1"])
         self.assertEqual(self.run_it(), 0)
         os.remove(os.path.join(self.d, "requests.completed"))  # what main.py does at the next start
@@ -52,8 +59,25 @@ class MakePending(unittest.TestCase):
         self.assertEqual(list(pd.read_csv(self.pending).columns), ["PatientID", "StudyInstanceUID", "StudyDate"])
 
     def test_exit_1_when_nothing_is_pending(self):
+        for pid, uid in (("1", "1.1"), ("2", "1.2"), ("3", "1.3")):
+            store(self.d, pid, uid)
         write_completed(self.d, ["1.1", "1.2", "1.3"])
         self.assertEqual(self.run_it(), 1)
+
+    def test_completed_without_files_stays_pending(self):
+        store(self.d, "1", "1.1")
+        os.makedirs(os.path.join(self.d, "2", "1.2"))  # empty folder
+        write_completed(self.d, ["1.1", "1.2", "1.3"])
+        self.assertEqual(self.run_it(), 0)
+        self.assertEqual(list(pd.read_csv(self.pending, dtype=str).StudyInstanceUID), ["1.2", "1.3"])
+
+    def test_recheck_removes_old_done_studies_without_files(self):
+        store(self.d, "1", "1.1")
+        open(os.path.join(self.d, "done_studies.txt"), "w").write("1.1\n1.2\n")
+        self.run_it()
+        self.assertEqual(open(os.path.join(self.d, "done_studies.txt")).read().split(), ["1.1", "1.2"])
+        make_pending.main(["--out-dir", self.d, "--master", self.master, "--pending", self.pending, "--recheck"])
+        self.assertEqual(open(os.path.join(self.d, "done_studies.txt")).read().split(), ["1.1"])
 
 
 class SelectStudies(unittest.TestCase):
@@ -106,6 +130,9 @@ class ReorganizeTmp(unittest.TestCase):
     def test_recent_files_are_left_for_the_live_writer(self):
         dicom_file(os.path.join(self.d, "tmp", "a.dcm"))
         self.assertEqual(reorganize_tmp.run(self.d, "PatientID/StudyInstanceUID", "SOPInstanceUID", 900, 1), {})
+
+    def test_file_moved_by_a_live_writer_after_the_listing_is_skipped(self):
+        self.assertEqual(reorganize_tmp.age(os.path.join(self.d, "tmp", "gone.dcm"), 0), -1)
 
 
 class VerifyOnDisk(unittest.TestCase):

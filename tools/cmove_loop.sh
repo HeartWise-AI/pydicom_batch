@@ -54,7 +54,10 @@ while true; do
   port_busy && { log "port $PORT is busy (another pull?) - waiting"; sleep 300; continue; }
   before=$(done_n); t0=$(date +%s)
   timeout -k 30 "$CYCLE" "$PY" -u main.py -c "$CONFIG" -o c-move >> "$LOG" 2>&1; rc=$?
-  pkill -f "$pat" 2>/dev/null
+  pkill -f "$pat" 2>/dev/null; sleep 2
+  # A killed cycle leaves received files in tmp/. No writer is running now, so sweep them all into place
+  # before make_pending checks the disk; otherwise their studies look done with no files.
+  [ -d "$OUT/tmp" ] && "$PY" "$REPO/tools/reorganize_tmp.py" --out-dir "$OUT" --min-age 0 >> "$LOG" 2>&1
   pending >/dev/null; gained=$(( $(done_n) - before )); dur=$(( $(date +%s) - t0 ))
   log "cycle rc=$rc ${dur}s gained=$gained done=$(done_n)"
   if [ $rc -ne 124 ] && [ $dur -lt 600 ]; then
